@@ -26,7 +26,10 @@ VIEWER1=$(token viewer1)
 VIEWER2=$(token viewer2)
 STAFF=$(token staff1)
 OTHER=$(token viewer1 other-client)
-[ -n "$VIEWER1" ] && [ -n "$VIEWER2" ] && [ -n "$STAFF" ] || { echo "FAIL не удалось получить токены Keycloak"; exit 1; }
+if [ -z "$VIEWER1" ] || [ -z "$VIEWER2" ] || [ -z "$STAFF" ] || [ -z "$OTHER" ]; then
+  echo "FAIL не удалось получить токены Keycloak"
+  exit 1
+fi
 
 SESSION=$(curl -s "$API/sessions" | sed -n 's/^\[{"id":\([0-9]*\).*/\1/p')
 SEAT=$(curl -s "$API/sessions/$SESSION/seats" | grep -o '"seatId":[0-9]*,"row":[0-9]*,"number":[0-9]*,"state":"free"' | head -1 | sed 's/"seatId":\([0-9]*\).*/\1/')
