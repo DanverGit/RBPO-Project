@@ -16,12 +16,14 @@ from passive_dast import read_observations, summarize
 
 TARGET = "http://api:8080"
 ZAP_IMAGE = "zaproxy/zap-stable:2.17.1"
+# ZAP can treat private addresses on its own listening port as its control API.
+ZAP_PORT = "8081"
 CONTEXT = "CinemaBooking"
 
 
 def zap_api(container, key, endpoint, *, wait=False, **query):
     # ZAP recognises control calls on its container port. The host port serves the smoke proxy.
-    url = f"http://127.0.0.1:8080/JSON/{endpoint}/"
+    url = f"http://127.0.0.1:{ZAP_PORT}/JSON/{endpoint}/"
     if query:
         url += "?" + urlencode(query)
     command = ["docker", "exec", container, "curl", "--noproxy", "*", "--fail", "--silent", "--show-error",
@@ -81,7 +83,10 @@ def collect_reports(api, reports_dir):
                 "staff_path_observed": f"{TARGET}/staff/bookings" in routes}
     save_json(reports_dir, "zap-observed.json", observed)
 
-    coverage = summarize(read_observations(reports_dir / "smoke-http.jsonl"))
+    try:
+        coverage = summarize(read_observations(reports_dir / "smoke-http.jsonl"))
+    except ValueError as error:
+        raise RuntimeError(f"Proxy smoke coverage: {error}. See smoke.log.") from None
     save_json(reports_dir, "dast-coverage.json", coverage)
     if not observed["viewer_path_observed"] or not observed["staff_path_observed"]:
         raise RuntimeError("ZAP did not observe both the viewer and staff endpoints")
@@ -92,11 +97,11 @@ def run(reports_dir, compose_project):
     key = secrets.token_hex(32)
     container = subprocess.check_output([
         "docker", "run", "--detach", "--rm", "--network", f"{compose_project}_default",
-        "--publish", "127.0.0.1::8080", ZAP_IMAGE,
-        "zap.sh", "-daemon", "-host", "0.0.0.0", "-port", "8080", "-config", f"api.key={key}",
+        "--publish", f"127.0.0.1::{ZAP_PORT}", "--env", f"ZAP_PORT={ZAP_PORT}", ZAP_IMAGE,
+        "zap.sh", "-daemon", "-host", "0.0.0.0", "-port", ZAP_PORT, "-config", f"api.key={key}",
     ], text=True).strip()
     try:
-        port = subprocess.check_output(["docker", "port", container, "8080/tcp"], text=True).strip()
+        port = subprocess.check_output(["docker", "port", container, f"{ZAP_PORT}/tcp"], text=True).strip()
         api = partial(zap_api, container, key)
         version = api("core/view/version", wait=True)
         if not isinstance(version.get("version"), str):
