@@ -112,7 +112,7 @@ jobs:
 
       - name: Run passive DAST using Python smoke traffic
         if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
-        run: bash scripts/zap-passive.sh "$CI_EVIDENCE"
+        run: python3 scripts/zap_passive.py "$CI_EVIDENCE"
 
       - name: Prepare Trivy and export the running API image
         if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
