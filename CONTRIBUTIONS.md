@@ -23,3 +23,13 @@
 | Результат | Вклад | Проверяемый след |
 | --- | --- | --- |
 | Составление и проверка документов к EK1 | Участвовал в составлении требований, модели угроз и проектных решений; проверил согласованность SR, T и D с паспортом и реализованным API перед слиянием | Ревью PR [#2](https://github.com/DanverGit/RBPO-Project/pull/2#pullrequestreview-5428006123) |
+
+## ЭК3. Личный вклад по цепочкам
+
+| Участник | Подтверждение свойства или исправление | Автоматизированная проверка |
+| --- | --- | --- |
+| M1 | Сформулировал критерии доступа [SR-01 и SR-03](https://github.com/DanverGit/RBPO-Project/commit/1b1603d) и проверил их согласованность в [ревью](https://github.com/DanverGit/RBPO-Project/pull/2#pullrequestreview-5428014903). Сопоставление требуемых отказов с E-01 и E-02 приведено в [G-01](docs/release-decision.md). | В истории DanverGit — [подключение текущей ветки к CI](https://github.com/DanverGit/RBPO-Project/commit/85fdaef). Изменение и сверку G-01 подготовил Codex по заданию пользователя. Личное ревью M1 этих результатов пока не зафиксировано. |
+| M2 | Реализовал и проверил SR-08 в [тестах квоты](https://github.com/DanverGit/RBPO-Project/commit/795e28a). [E-05](docs/evidence-index.md) связывает параллельные запросы с состоянием БД и границей защиты T-06. | [Перенёс запуск ZAP в Python](https://github.com/DanverGit/RBPO-Project/commit/f2f048a), [разделил порты прокси и API](https://github.com/DanverGit/RBPO-Project/commit/2ebda7d). Результат виден при сравнении [№2](https://github.com/DanverGit/RBPO-Project/actions/runs/49360246212) и [№3](https://github.com/DanverGit/RBPO-Project/actions/runs/49369853924). |
+| M3 | [Ревью PR №2](https://github.com/DanverGit/RBPO-Project/pull/2#pullrequestreview-5428006123) подтверждает участие в согласовании проектных решений. Персональный вывод M3 по результатам [E-03 и E-04](docs/evidence-index.md) в материалах ЭК3 отсутствует. | [Тесты согласованности](tests/CinemaBooking.Tests/BookingConsistencyTests.cs) и [отчёт CI](https://github.com/DanverGit/RBPO-Project/actions/runs/49369853924) доступны команде. Личный запуск, изменение или ревью автоматизированной проверки со стороны M3 не подтверждены. |
+
+Для подтверждения личного вклада M1 и M3 нужны ссылки на выполненную ими работу с конкретным наблюдением по свойству и по автоматической проверке. Авторство общего отчёта CI участникам не приписывается.
