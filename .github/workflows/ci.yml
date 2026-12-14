@@ -13,15 +13,17 @@ defaults:
     shell: bash
 
 jobs:
-  build-test-smoke:
+  build-test-source:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        id: dotnet
         with:
           dotnet-version: 10.0.x
 
@@ -32,7 +34,6 @@ jobs:
           printf 'CI_EVIDENCE=%s\n' "$evidence_dir" >> "$GITHUB_ENV"
           git rev-parse HEAD > "$evidence_dir/checked-commit.txt"
           dotnet --info > "$evidence_dir/dotnet-info.txt"
-          docker compose version > "$evidence_dir/compose-version.txt"
 
       - name: Restore and build
         run: |
@@ -44,23 +45,66 @@ jobs:
           dotnet test CinemaBooking.sln --configuration Release --no-build \
             --logger "trx;LogFileName=integration.trx" --results-directory "$CI_EVIDENCE"
 
+      - name: Check source, history and dependencies
+        if: ${{ !cancelled() && steps.dotnet.outcome == 'success' }}
+        uses: ./.github/actions/security-checks
+        with:
+          scope: source
+          reports-dir: ${{ runner.temp }}/ci-evidence/security
+
+      - name: Upload source and test evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: source-and-tests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-evidence
+
+  image-and-stand:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: cinema-booking-ek3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Record stand environment
+        run: |
+          evidence_dir="$RUNNER_TEMP/ci-evidence"
+          mkdir -p "$evidence_dir"
+          printf 'CI_EVIDENCE=%s\n' "$evidence_dir" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$evidence_dir/checked-commit.txt"
+          docker compose version > "$evidence_dir/compose-version.txt"
+          python3 --version > "$evidence_dir/python-version.txt"
+
       - name: Build image and start Compose
         id: compose
         run: |
           docker compose up --detach --build --wait --wait-timeout 240
           container_id=$(docker compose ps --quiet api)
-          docker inspect --format '{{.Image}}' "$container_id" > "$CI_EVIDENCE/image-id.txt"
+          image_id=$(docker inspect --format '{{.Image}}' "$container_id")
+          printf '%s\n' "$image_id" > "$CI_EVIDENCE/image-id.txt"
+          printf 'image-id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
 
-      - name: Run smoke test with Keycloak
-        run: bash scripts/smoke.sh | tee "$CI_EVIDENCE/smoke.log"
+      - name: Run Python smoke and collect passive DAST evidence
+        run: bash scripts/zap-passive.sh "$CI_EVIDENCE"
+
+      - name: Scan the tested image and export its SBOM
+        if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
+        uses: ./.github/actions/security-checks
+        with:
+          scope: image
+          image-ref: ${{ steps.compose.outputs.image-id }}
+          reports-dir: ${{ runner.temp }}/ci-evidence/security
 
       - name: Save Compose logs
         if: ${{ always() && (steps.compose.outcome == 'success' || steps.compose.outcome == 'failure') }}
         run: docker compose logs --no-color > "$CI_EVIDENCE/compose.log"
 
-      - name: Upload CI evidence
-        if: ${{ always() }}
+      - name: Upload image and stand evidence
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ci-evidence-${{ github.run_attempt }}
+          name: image-and-stand-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-evidence
