@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - ek3-ci-experiment
+      - ek3-ci-experiment-ext
 
 permissions:
   contents: read
