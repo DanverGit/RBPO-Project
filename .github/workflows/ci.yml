@@ -18,39 +18,61 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: checkout
         with:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Record source version
+        run: |
+          evidence="$RUNNER_TEMP/ci-evidence"
+          mkdir -p "$evidence/security"
+          echo "CI_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$evidence/checked-commit.txt"
+
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
-        id: dotnet
         with:
           dotnet-version: 10.0.x
 
-      - name: Record build environment
+      - name: Restore NuGet packages
+        id: restore
         run: |
-          evidence_dir="$RUNNER_TEMP/ci-evidence"
-          mkdir -p "$evidence_dir"
-          printf 'CI_EVIDENCE=%s\n' "$evidence_dir" >> "$GITHUB_ENV"
-          git rev-parse HEAD > "$evidence_dir/checked-commit.txt"
-          dotnet --info > "$evidence_dir/dotnet-info.txt"
+          dotnet --info > "$CI_EVIDENCE/dotnet-info.txt"
+          dotnet restore CinemaBooking.sln '-warnaserror:NU1900;NU1905' \
+            2>&1 | tee "$CI_EVIDENCE/security/nuget-restore.log"
 
-      - name: Restore and build
+      - name: Build API and run SAST
         run: |
-          dotnet restore CinemaBooking.sln
-          dotnet build CinemaBooking.sln --configuration Release --no-restore
+          dotnet build src/CinemaBooking.Api/CinemaBooking.Api.csproj --configuration Release --no-restore \
+            -p:EnableNETAnalyzers=true -p:RunAnalyzersDuringBuild=true -p:AnalysisModeSecurity=All \
+            "-p:ErrorLog=$CI_EVIDENCE/security/sast.sarif" 2>&1 | tee "$CI_EVIDENCE/security/sast-build.log"
+          jq -e '.runs | length > 0' "$CI_EVIDENCE/security/sast.sarif" > /dev/null
 
       - name: Run integration tests
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
         run: |
-          dotnet test CinemaBooking.sln --configuration Release --no-build \
+          dotnet test CinemaBooking.sln --configuration Release --no-restore \
             --logger "trx;LogFileName=integration.trx" --results-directory "$CI_EVIDENCE"
 
-      - name: Check source, history and dependencies
-        if: ${{ !cancelled() && steps.dotnet.outcome == 'success' }}
-        uses: ./.github/actions/security-checks
-        with:
-          scope: source
-          reports-dir: ${{ runner.temp }}/ci-evidence/security
+      - name: Audit NuGet dependencies
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        run: |
+          dotnet package list --project CinemaBooking.sln --no-restore --include-transitive \
+            --vulnerable --format json --output-version 1 > "$CI_EVIDENCE/security/nuget-sca.json"
+          jq -e '.projects | length > 0' "$CI_EVIDENCE/security/nuget-sca.json" > /dev/null
+
+      - name: Scan Git history for secrets
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          scanner=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
+          echo "Gitleaks: $scanner; git --all ($(git rev-list --all --count) commits)"
+          docker run --rm --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly" \
+            "$scanner" git --log-opts=--all --redact=100 --no-banner --log-level=error \
+            --report-format=json --report-path=- --exit-code=0 /repo \
+            | jq -e '(. // []) | map({RuleID, File, StartLine, EndLine, Commit, Fingerprint})' \
+                > "$CI_EVIDENCE/security/gitleaks.json"
+          jq -r '"Gitleaks signals: \(length)"' "$CI_EVIDENCE/security/gitleaks.json"
 
       - name: Upload source and test evidence
         if: ${{ !cancelled() }}
@@ -71,35 +93,61 @@ jobs:
 
       - name: Record stand environment
         run: |
-          evidence_dir="$RUNNER_TEMP/ci-evidence"
-          mkdir -p "$evidence_dir"
-          printf 'CI_EVIDENCE=%s\n' "$evidence_dir" >> "$GITHUB_ENV"
-          git rev-parse HEAD > "$evidence_dir/checked-commit.txt"
-          docker compose version > "$evidence_dir/compose-version.txt"
-          python3 --version > "$evidence_dir/python-version.txt"
+          evidence="$RUNNER_TEMP/ci-evidence"
+          mkdir -p "$evidence/security"
+          echo "CI_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$evidence/checked-commit.txt"
+          docker compose version > "$evidence/compose-version.txt"
+          python3 --version > "$evidence/python-version.txt"
 
       - name: Build image and start Compose
         id: compose
         run: |
           docker compose up --detach --build --wait --wait-timeout 240
-          container_id=$(docker compose ps --quiet api)
-          image_id=$(docker inspect --format '{{.Image}}' "$container_id")
-          printf '%s\n' "$image_id" > "$CI_EVIDENCE/image-id.txt"
-          printf 'image-id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+          docker inspect --format '{{.Image}}' "$(docker compose ps --quiet api)" \
+            > "$CI_EVIDENCE/image-id.txt"
 
-      - name: Run Python smoke and collect passive DAST evidence
+      - name: Run Python smoke against Compose
+        run: python3 scripts/smoke.py 2>&1 | tee "$CI_EVIDENCE/smoke-direct.log"
+
+      - name: Run passive DAST using Python smoke traffic
+        if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
         run: bash scripts/zap-passive.sh "$CI_EVIDENCE"
 
-      - name: Scan the tested image and export its SBOM
+      - name: Prepare Trivy and export the running API image
         if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
-        uses: ./.github/actions/security-checks
-        with:
-          scope: image
-          image-ref: ${{ steps.compose.outputs.image-id }}
-          reports-dir: ${{ runner.temp }}/ci-evidence/security
+        id: trivy
+        run: |
+          docker image save --output "$RUNNER_TEMP/api-image.tar" "$(cat "$CI_EVIDENCE/image-id.txt")"
+          archive="$RUNNER_TEMP/trivy_0.77.0_Linux-64bit.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz \
+            --output "$archive"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP" trivy
+
+      - name: Scan the API image with Trivy
+        if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+        run: |
+          report="$CI_EVIDENCE/security/image-trivy.json"
+          "$RUNNER_TEMP/trivy" image --input "$RUNNER_TEMP/api-image.tar" \
+            --scanners vuln --format json --output "$report"
+          jq -e --arg image_id "$(cat "$CI_EVIDENCE/image-id.txt")" \
+            '.Metadata.ImageID == $image_id' "$report" > /dev/null
+          "$RUNNER_TEMP/trivy" --version > "$CI_EVIDENCE/security/trivy-version.txt"
+          jq -r '.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")
+                 | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion] | @tsv' "$report" | sort -u
+
+      - name: Export CycloneDX SBOM
+        if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+        run: |
+          report="$CI_EVIDENCE/security/image-sbom.cdx.json"
+          "$RUNNER_TEMP/trivy" image --input "$RUNNER_TEMP/api-image.tar" \
+            --format cyclonedx --output "$report"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$report" > /dev/null
 
       - name: Save Compose logs
-        if: ${{ always() && (steps.compose.outcome == 'success' || steps.compose.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.compose.outcome == 'success' || steps.compose.outcome == 'failure') }}
         run: docker compose logs --no-color > "$CI_EVIDENCE/compose.log"
 
       - name: Upload image and stand evidence

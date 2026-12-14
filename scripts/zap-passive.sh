@@ -12,16 +12,16 @@ zap_key=$(openssl rand -hex 32)
 zap_container=$(docker run --detach --rm \
   --network "$compose_network" --publish 127.0.0.1::8080 \
   "$zap_image" zap.sh -daemon -host 0.0.0.0 -port 8080 \
-  -config "api.key=$zap_key" \
-  -config 'api.addrs.addr.name=.*' -config api.addrs.addr.regex=true)
+  -config "api.key=$zap_key")
 trap 'docker stop "$zap_container" >/dev/null || true' EXIT
 proxy_url="http://$(docker port "$zap_container" 8080/tcp)"
 
 zap_api() {
   local endpoint=$1
   shift
-  curl --noproxy '*' --fail --silent --show-error --max-time 10 --get \
-    --header "X-ZAP-API-Key: $zap_key" "$proxy_url/JSON/$endpoint/" "$@"
+  # The host port is for proxy traffic. ZAP recognises API calls on its own listening port.
+  docker exec "$zap_container" curl --noproxy '*' --fail --silent --show-error --max-time 10 --get \
+    --header "X-ZAP-API-Key: $zap_key" "http://127.0.0.1:8080/JSON/$endpoint/" "$@"
 }
 
 zap_api core/view/version --retry 25 --retry-all-errors --retry-delay 2 --retry-max-time 75 \
