@@ -159,7 +159,7 @@ Cinema Booking — сервис бронирования билетов в ки�
 
 ## 10. Локальный запуск
 
-**Окружение:** Docker Desktop с Docker Compose v2; свободные порты 5080 и 8080. Для `scripts/smoke.sh` нужен bash и curl (на Windows — Git Bash). Для разработки и запуска тестов вне контейнера — .NET SDK 10.
+**Окружение:** Docker Desktop с Docker Compose v2 и свободные порты 5080 и 8080. Для smoke-проверки нужен Python 3. Для разработки и запуска тестов вне контейнера — .NET SDK 10.
 
 **Запуск** (из корня репозитория):
 
@@ -183,7 +183,7 @@ docker compose up -d --build --wait
 curl http://localhost:5080/health
 # ожидается: {"status":"ok"}
 
-bash scripts/smoke.sh
+python scripts/smoke.py
 # ожидается: «Все проверки пройдены» — бронирование, отказ в чужом бронировании и /staff для зрителя,
 # отказ при повторном бронировании места, отклонение токена другого клиента, отмена сотрудником
 ```
@@ -211,3 +211,35 @@ docker compose --profile test run --rm tests
 Ожидаемый результат: `Passed! - Failed: 0`.
 
 **Остановка:** `docker compose down` (с флагом `-v` — вместе с данными БД).
+
+## 11. Комплект ЭК3
+
+Начните с [решения о выпуске](docs/release-decision.md). Для каждого условия в нём указано основание. [Индекс свидетельств](docs/evidence-index.md) связывает угрозы, требования, тесты и журналы, а [реестр](docs/findings-register.md) содержит разбор CVE и ограничения проверок. См. также [личный вклад](CONTRIBUTIONS.md) и [использование ИИ](AI_USAGE.md).
+
+### Повторение CI
+
+1. Из корня репозитория проверьте `git branch --show-current` и `git rev-parse HEAD`. [Cinema Booking CI](.github/workflows/ci.yml) запускается при push в `ek3-ci-experiment-ext`. Для повтора без изменения сданной версии откройте [Actions этой ветки](https://github.com/DanverGit/RBPO-Project/actions?query=branch%3Aek3-ci-experiment-ext), выберите запуск по SHA и при наличии прав нажмите **Re-run all jobs**.
+2. На Ubuntu 24.04 задание `build-test-source` восстанавливает пакеты с .NET SDK 10, собирает API в Release с анализаторами, запускает интеграционные тесты, NuGet Audit и Gitleaks. Задание `image-and-stand` поднимает Compose, выполняет прямой smoke и пассивный DAST, экспортирует работающий образ для Trivy и CycloneDX. Для локального запуска тестов см. раздел 10.
+3. В **Summary → Artifacts** скачайте `source-and-tests-<попытка>` и `image-and-stand-<попытка>` под учётной записью с доступом. В обоих архивах сверьте `checked-commit.txt` с полным SHA, а `image-id.txt` с `Metadata.ImageID` в `security/image-trivy.json`. Проверьте `integration.trx`, логи smoke и отчёты из индекса. В [исходном прогоне №3](https://github.com/DanverGit/RBPO-Project/actions/runs/49369853924) прошёл 31 тест, при этом осталась F-01. Сравнивайте результаты с учётом даты обновления баз сканеров.
+4. До окончания оценивания сохраняйте оба архива и доступ преподавателя к ним. Если срок хранения в Actions короче, заранее сохраните копии в доступном преподавателю хранилище с указанием SHA, номера запуска и попытки. Для сдачи за 48 часов до защиты передайте [URL репозитория](https://github.com/DanverGit/RBPO-Project) и полный SHA финального коммита через канал преподавателя.
+
+### Повторение пассивного DAST
+
+В Bash из корня зафиксированной версии с Docker Compose v2 и Python 3 выполните команды ниже. Остановите предыдущий стенд из раздела 10, если заняты порты 5080 и 8080. Используйте отдельный учебный стенд с демонстрационными данными.
+
+```bash
+(
+  set -e
+  export COMPOSE_PROJECT_NAME=cinema-booking-ek3
+  reports="$(mktemp -d)"
+  echo "$reports"
+  git rev-parse HEAD > "$reports/checked-commit.txt"
+  trap 'docker compose down' EXIT
+  docker compose up --detach --build --wait --wait-timeout 240
+  docker inspect --format '{{.Image}}' "$(docker compose ps --quiet api)" > "$reports/image-id.txt"
+  python3 scripts/smoke.py
+  python3 scripts/zap_passive.py "$reports"
+)
+```
+
+[Скрипт ZAP](scripts/zap_passive.py) сам запускает прокси в сети Compose, обращается к API по `http://api:8080` и получает токены напрямую у Keycloak. В напечатанном каталоге проверьте `smoke.log`, `smoke-http.jsonl`, оба признака наблюдения маршрутов в `zap-observed.json` и `access_checks` в `dast-coverage.json`. Для GET `/staff/bookings` ожидаются 401 без токена, 403 для зрителя и 200 для сотрудника. Отдельно разберите `alerts` в `zap-passive.json` и пропуски в `routes_without_successful_response_for_expected_role`. Проверяется только трафик smoke.

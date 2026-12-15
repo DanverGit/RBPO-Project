@@ -25,7 +25,7 @@ services:
       KC_HOSTNAME: http://localhost:8080
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./keycloak/cinema-realm.json:/opt/keycloak/data/import/cinema-realm.json:ro
     healthcheck:
@@ -43,7 +43,7 @@ services:
       Auth__Audience: cinema-api
       Auth__RequireHttpsMetadata: "false"
     ports:
-      - "5080:8080"
+      - "127.0.0.1:5080:8080"
     depends_on:
       db:
         condition: service_healthy

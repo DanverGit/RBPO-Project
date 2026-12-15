@@ -1,0 +1,159 @@
+name: Cinema Booking CI
+
+on:
+  push:
+    branches:
+      - ek3-ci-experiment
+      - ek3-ci-experiment-ext
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-test-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: checkout
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Record source version
+        run: |
+          evidence="$RUNNER_TEMP/ci-evidence"
+          mkdir -p "$evidence/security"
+          echo "CI_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$evidence/checked-commit.txt"
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore NuGet packages
+        id: restore
+        run: |
+          dotnet --info > "$CI_EVIDENCE/dotnet-info.txt"
+          dotnet restore CinemaBooking.sln '-warnaserror:NU1900;NU1905' \
+            2>&1 | tee "$CI_EVIDENCE/security/nuget-restore.log"
+
+      - name: Build API and run SAST
+        run: |
+          dotnet build src/CinemaBooking.Api/CinemaBooking.Api.csproj --configuration Release --no-restore \
+            -p:EnableNETAnalyzers=true -p:RunAnalyzersDuringBuild=true -p:AnalysisModeSecurity=All \
+            "-p:ErrorLog=$CI_EVIDENCE/security/sast.sarif" 2>&1 | tee "$CI_EVIDENCE/security/sast-build.log"
+          jq -e '.runs | length > 0' "$CI_EVIDENCE/security/sast.sarif" > /dev/null
+
+      - name: Run integration tests
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        run: |
+          dotnet test CinemaBooking.sln --configuration Release --no-restore \
+            --logger "trx;LogFileName=integration.trx" --results-directory "$CI_EVIDENCE"
+
+      - name: Audit NuGet dependencies
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        run: |
+          dotnet package list --project CinemaBooking.sln --no-restore --include-transitive \
+            --vulnerable --format json --output-version 1 > "$CI_EVIDENCE/security/nuget-sca.json"
+          jq -e '.projects | length > 0' "$CI_EVIDENCE/security/nuget-sca.json" > /dev/null
+
+      - name: Scan Git history for secrets
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          scanner=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:b109bc5f8f76a38196a3e413704fc5b9e3c32360bce4e4b603bd6f45b3721dbb
+          echo "Gitleaks: $scanner; git --all ($(git rev-list --all --count) commits)"
+          docker run --rm --network none \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/repo,readonly" \
+            "$scanner" git --log-opts=--all --redact=100 --no-banner --log-level=error \
+            --report-format=json --report-path=- --exit-code=0 /repo \
+            | jq -e '(. // []) | map({RuleID, File, StartLine, EndLine, Commit, Fingerprint})' \
+                > "$CI_EVIDENCE/security/gitleaks.json"
+          jq -r '"Gitleaks signals: \(length)"' "$CI_EVIDENCE/security/gitleaks.json"
+
+      - name: Upload source and test evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: source-and-tests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-evidence
+
+  image-and-stand:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: cinema-booking-ek3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Record stand environment
+        run: |
+          evidence="$RUNNER_TEMP/ci-evidence"
+          mkdir -p "$evidence/security"
+          echo "CI_EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$evidence/checked-commit.txt"
+          docker compose version > "$evidence/compose-version.txt"
+          python3 --version > "$evidence/python-version.txt"
+
+      - name: Build image and start Compose
+        id: compose
+        run: |
+          docker compose up --detach --build --wait --wait-timeout 240
+          docker inspect --format '{{.Image}}' "$(docker compose ps --quiet api)" \
+            > "$CI_EVIDENCE/image-id.txt"
+
+      - name: Run Python smoke against Compose
+        run: python3 scripts/smoke.py 2>&1 | tee "$CI_EVIDENCE/smoke-direct.log"
+
+      - name: Run passive DAST using Python smoke traffic
+        if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
+        run: python3 scripts/zap_passive.py "$CI_EVIDENCE"
+
+      - name: Prepare Trivy and export the running API image
+        if: ${{ !cancelled() && steps.compose.outcome == 'success' }}
+        id: trivy
+        run: |
+          docker image save --output "$RUNNER_TEMP/api-image.tar" "$(cat "$CI_EVIDENCE/image-id.txt")"
+          archive="$RUNNER_TEMP/trivy_0.77.0_Linux-64bit.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz \
+            --output "$archive"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --directory "$RUNNER_TEMP" trivy
+
+      - name: Scan the API image with Trivy
+        if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+        run: |
+          report="$CI_EVIDENCE/security/image-trivy.json"
+          "$RUNNER_TEMP/trivy" image --input "$RUNNER_TEMP/api-image.tar" \
+            --scanners vuln --format json --output "$report"
+          jq -e --arg image_id "$(cat "$CI_EVIDENCE/image-id.txt")" \
+            '.Metadata.ImageID == $image_id' "$report" > /dev/null
+          "$RUNNER_TEMP/trivy" --version > "$CI_EVIDENCE/security/trivy-version.txt"
+          jq -r '.Results[]?.Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")
+                 | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion] | @tsv' "$report" | sort -u
+
+      - name: Export CycloneDX SBOM
+        if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+        run: |
+          report="$CI_EVIDENCE/security/image-sbom.cdx.json"
+          "$RUNNER_TEMP/trivy" image --input "$RUNNER_TEMP/api-image.tar" \
+            --format cyclonedx --output "$report"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$report" > /dev/null
+
+      - name: Save Compose logs
+        if: ${{ !cancelled() && (steps.compose.outcome == 'success' || steps.compose.outcome == 'failure') }}
+        run: docker compose logs --no-color > "$CI_EVIDENCE/compose.log"
+
+      - name: Upload image and stand evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: image-and-stand-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-evidence
